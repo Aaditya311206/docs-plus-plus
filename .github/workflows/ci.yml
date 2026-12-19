@@ -1,0 +1,43 @@
+name: Docs++ checks
+'on': [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    name: Ubuntu / ${{ matrix.build }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [ordinary, ubsan]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build C17 programs and unit binary
+        if: matrix.build == 'ordinary'
+        run: make -j4 all
+      - name: Build with nonrecoverable UBSan
+        if: matrix.build == 'ubsan'
+        run: make -j4 all CFLAGS='-std=c17 -Wall -Wextra -Wpedantic -Werror -O1 -g -pthread -fsanitize=undefined -fno-sanitize-recover=all'
+      - name: Unit and integration tests (ordinary EXEC policy)
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          echo "::notice::Strict EXEC unavailable in this job. No delegated worker cgroup is configured. EXEC_UNAVAILABLE is a fallback."
+          timeout -k 10s 240s make test
+      - name: Two-client demo
+        if: matrix.build == 'ordinary'
+        run: timeout -k 10s 60s make demo
+      - name: Stable replica selection
+        if: matrix.build == 'ordinary'
+        run: |
+          gcc -std=c17 -Wall -Wextra -Wpedantic -Werror -O2 -pthread src/common.c src/isolated_exec.c tests/replica_selection_test.c -o bin/replica_selection_test
+          tmp=$(mktemp -d)
+          timeout 15s bin/replica_selection_test "$tmp/catalog.db"
+      - name: Ordered replay and recovery
+        if: matrix.build == 'ordinary'
+        run: timeout -k 10s 180s python3 -B tests/replica_history.py

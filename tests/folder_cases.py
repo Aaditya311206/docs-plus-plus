@@ -1,0 +1,32 @@
+class FolderCases:
+    def test_09a_folder_paths_move_and_acl(self):
+        alice, bob = self.owner, self.bob
+        self.ok(alice.command("CREATEFOLDER", "team"))
+        self.ok(alice.command("CREATEFOLDER", "team/drafts"))
+        self.error(alice.command("CREATEFOLDER", "missing/child"), "NOT_FOUND")
+        self.error(alice.command("CREATE", "team/../escape"), "BAD_REQUEST")
+        self.create("folder-note", "Original.")
+        self.ok(alice.command("ADDACCESS", "folder-note", "bob", "W"))
+        writer, response = bob.open_direct("WRITE", "folder-note", 0)
+        self.ok(response)
+        with writer:
+            from integration import send, receive
+            self.error(bob.command("MOVE", "folder-note", "team"), "ACCESS_DENIED")
+            self.ok(alice.command("MOVE", "folder-note", "team/drafts"))
+            send(writer, ["INSERT", "0", "Moved"])
+            self.ok(receive(writer))
+            send(writer, ["ETIRW"])
+            self.ok(receive(writer))
+        self.error(alice.command("READ", "folder-note"), "NOT_FOUND")
+        self.assertEqual(bob.read("team/drafts/folder-note"), "Moved Original.")
+        self.assertIn("File: team/drafts/folder-note", bob.command("INFO","team/drafts/folder-note")[1])
+        self.assertIn("team/drafts/", alice.command("VIEWFOLDER","team"))
+        self.assertIn("team/drafts/folder-note", bob.command("VIEWFOLDER","team/drafts"))
+        self.assertNotIn("team/drafts/folder-note", self.eve.command("VIEWFOLDER","team/drafts"))
+        self.create("folder-note", "Reused name.")
+        self.assertEqual(alice.read("folder-note"), "Reused name.")
+        self.assertEqual(alice.read("team/drafts/folder-note"), "Moved Original.")
+        self.error(alice.command("MOVE","team/drafts/folder-note","/"),"ALREADY_EXISTS")
+        self.ok(alice.command("DELETE","folder-note"))
+        self.create("team/drafts/direct", "Nested.")
+        self.assertEqual(alice.read("team/drafts/direct"), "Nested.")
