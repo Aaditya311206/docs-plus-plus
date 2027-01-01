@@ -29,7 +29,7 @@ The worker design uses bubblewrap's documented namespace, mount and seccomp opti
 
 ## Linux task budget
 
-For strict verification from a fresh build, set `DOCSPP_EXEC_CGROUP` to the preconfigured worker leaf described below, then run `DOCSPP_REQUIRE_EXEC=1 make test` in that environment. The Name Server inherits this setting. Look for the isolated socket check, 50 tests and OK. The normal suite can instead report verified EXEC_UNAVAILABLE. A machine without the required delegation can still run the editing demo.
+For strict verification from a fresh build, set `DOCSPP_EXEC_CGROUP` to the preconfigured worker leaf described below, then run `DOCSPP_REQUIRE_EXEC=1 make test` in that environment. The Name Server inherits this setting. Look for the isolated socket check, 64 tests and OK. The normal suite can instead report verified EXEC_UNAVAILABLE. A machine without the required delegation can still run the editing demo.
 
 Set `DOCSPP_EXEC_CGROUP` on the Name Server to the absolute path of a dedicated cgroup v2 leaf under an existing user delegation. Keep the server in a separate sibling leaf. The common delegated parent must allow placement and have the pids controller enabled for its children. The worker leaf must have a fixed numeric `pids.max` from 1 through 256. Use 256 for normal operation and share the same leaf across all concurrent workers. Keep it in place for the lifetime of the server.
 
