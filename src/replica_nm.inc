@@ -134,8 +134,7 @@ static Msg verify_copy(const Msg *q) {
         m->accessed = (uint64_t)time(NULL);
         free(m->last_user);
         m->last_user = dupstr(q->v[4]);
-        if (!save_catalog())
-            return failure(E_IO, "Cannot record replica access");
+        save_access_time();
     }
     return message(1, "OK");
 }

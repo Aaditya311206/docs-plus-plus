@@ -84,6 +84,12 @@ static int save_catalog(void) {
     msg_free(&m);
     return ok;
 }
+/* Access times are informational. A full disk must not make saved documents
+ * unreadable, so a read only logs that its time could not be stored. */
+static void save_access_time(void) {
+    if (!save_catalog())
+        log_event("local", "-", "ACCESS_TIME", E_IO);
+}
 /* Both the disk catalog and storage RPCs use the same metadata fields.
  * Validate their shape before interpreting counts or installing an ACL. */
 static int read_file_meta(const Msg *message, size_t i, Meta *out) {
@@ -208,7 +214,8 @@ static void install_meta(Meta *fresh, int read_event) {
 static int alive(const Server *s) { return s && time(NULL) - s->seen <= 7; }
 #include "replica_nm.inc"
 static Msg ss_call(Server *s, const Msg *q) {
-    if (q->n > 3 && map_get(&stale_primaries, q->v[3]))
+    /* An outdated or missing primary is no reason to keep an unwanted file. */
+    if (strcmp(q->v[2], "DELETE") && map_get(&stale_primaries, q->v[3]))
         return failure(E_OFFLINE, "Primary snapshot is recovering");
     Msg r = {0};
     if (!alive(s) || !rpc(s->host, s->control, q, &r)) {
@@ -263,6 +270,16 @@ static int recheck_inventory(Server *server) {
     msg_free(&reply);
     return ok;
 }
+/* Whether a file that the catalog does not list may join it under its own name.
+ * An untouched file with a generated key is left from a CREATE that the name
+ * server never finished, and the path it was meant for is unknown. */
+static int can_adopt(const Meta *m) {
+    int leftover = m->revision == 1 && !m->bytes && strlen(m->name) == 36 &&
+                   !strncmp(m->name, "doc-", 4) &&
+                   strspn(m->name + 4, "0123456789abcdef") == 32;
+    return !leftover && !map_get(&retired_keys, m->name) && !map_get(&folders, m->name) &&
+           !map_get(&keys_by_path, m->name);
+}
 static Msg internal(const Msg *q) {
     if (q->n < 3 || strcmp(q->v[1], secret))
         return failure(E_ACCESS, "Invalid registration credentials");
@@ -307,7 +324,9 @@ static Msg internal(const Msg *q) {
             return failure(E_NOT_FOUND, "File is not assigned to this server");
         }
         install_meta(m, !edit);
-        if (!save_catalog())
+        if (!edit)
+            save_access_time();
+        else if (!save_catalog())
             return failure(E_IO, "Could not persist catalog");
         return message(1, "OK");
     }
@@ -322,12 +341,10 @@ static Msg internal(const Msg *q) {
             Meta m;
             if (!read_file_meta(q, i, &m))
                 return failure(E_PROTOCOL, "Invalid storage inventory metadata");
-            Meta *old = map_get(&files, m.name);
-            int conflict = (old && strcmp(old->server, q->v[2])) || strcmp(m.server, q->v[2]) ||
-                           !valid_name(m.name);
+            int foreign = strcmp(m.server, q->v[2]);
             meta_free(&m);
-            if (conflict)
-                return failure("NAME_CONFLICT", "A filename belongs to another storage server");
+            if (foreign)
+                return failure(E_PROTOCOL, "Inventory describes another storage server");
         }
         if (!s) {
             s = xmalloc(sizeof(*s));
@@ -353,12 +370,20 @@ static Msg internal(const Msg *q) {
             Meta *m = xmalloc(sizeof(*m));
             /* Validated in the first pass before changing the server record. */
             meta_read(q, i, m);
-            if (map_get(&retired_keys, m->name)) {
+            Meta *known = map_get(&files, m->name);
+            /* An unfinished CREATE or an old disk image can leave a file whose
+             * name now belongs to something else. Leave it on that disk. It
+             * must not keep the server's other documents offline. */
+            if (known ? strcmp(known->server, s->id) : !can_adopt(m)) {
+                if (!map_get(&retired_keys, m->name)) {
+                    char *note = format("Ignored %s: unfinished CREATE or name in use", m->name);
+                    log_event(s->id, "-", "REGISTER", note);
+                    free(note);
+                }
                 meta_free(m);
                 free(m);
                 continue;
             }
-            Meta *known = map_get(&files, m->name);
             if (known && known->revision > m->revision)
                 map_put(&stale_primaries, m->name, (void *)1);
             else
@@ -596,7 +621,10 @@ static Msg client_request(const Msg *q, const char *user) {
         Msg c = control_msg(op, name, user);
         Msg r = ss_call(s, &c);
         msg_free(&c);
-        if (is_ok(&r)) {
+        /* Storage without the file has already run a DELETE whose reply was
+         * lost. Finish it here, or the name could never be used again. */
+        int gone = !strcmp(op, "DELETE") && r.n > 1 && !strcmp(r.v[1], E_NOT_FOUND);
+        if (is_ok(&r) || gone) {
             if (!strcmp(op, "DELETE")) {
                 forget_copies(name);
                 map_put(&retired_keys, name, (void *)1);
@@ -765,10 +793,7 @@ static void execute_file(sock_t socket, const char *peer, const Msg *q, const ch
                     reply = failure(E_PROTOCOL, "Invalid storage metadata");
                 } else {
                     install_meta(latest, 1);
-                    if (!save_catalog()) {
-                        msg_free(&reply);
-                        reply = failure(E_IO, "Could not save access metadata");
-                    }
+                    save_access_time();
                 }
             }
         }
