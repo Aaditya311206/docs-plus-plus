@@ -49,34 +49,33 @@ static Msg repair_primary(const char *key, const Msg *snap) {
     return message(1, "OK");
 }
 
-/* The first export pins a starting snapshot even if its response is lost.
- * Further exports advance only on evidence of a destination ACK. */
-static int pin_revision(Document *d, const char *destination, size_t ack, size_t *revision) {
-    Msg state = {0};
+/* The revision a destination is offered next, or 0 before it is enrolled. */
+static size_t cursor_of(Document *d, const char *destination) {
     uint64_t floor;
-    int ok = load_cursors(d, &state, &floor);
-    if (!ok || ack > d->meta.revision) {
-        msg_free(&state);
-        return 0;
-    }
-    size_t i = 0, next = d->meta.revision;
+    size_t next = 0;
+    Msg state = load_cursors(d, &floor);
+    for (size_t i = 0; i < state.n; i += 2)
+        if (!strcmp(state.v[i], destination))
+            parse_index(state.v[i + 1], &next);
+    msg_free(&state);
+    return next;
+}
+
+static int move_cursor(Document *d, const char *destination, size_t next) {
+    uint64_t floor;
+    Msg state = load_cursors(d, &floor);
+    size_t i = 0;
     while (i < state.n && strcmp(state.v[i], destination))
         i += 2;
-    if (i < state.n) {
-        parse_index(state.v[i + 1], &next);
-        if (ack == next && next < d->meta.revision)
-            ++next;
-    } else {
+    if (i == state.n) {
         msg_add(&state, destination);
         msg_add(&state, "");
     }
+    int ok = 1;
     char *value = format("%zu", next);
     if (strcmp(state.v[i + 1], value)) {
         free(state.v[i + 1]);
         state.v[i + 1] = value;
-        char *path = format("%s.cursors", d->path);
-        ok = disk_save_catalog(path, &state);
-        free(path);
         uint64_t keep = next;
         for (size_t j = 1; j < state.n; j += 2) {
             size_t pinned = 0;
@@ -85,35 +84,50 @@ static int pin_revision(Document *d, const char *destination, size_t ack, size_t
                 keep = pinned;
         }
         /* Never reclaim a slot until all cursor advances are durable. */
-        while (ok && floor < keep) {
-            path = history_path(d, floor++);
-            if (remove(path) && errno != ENOENT)
-                log_event("local", "-", "REPLICATION_CLEANUP", E_IO);
-            free(path);
-        }
+        ok = save_cursors(d, &state);
+        if (ok)
+            drop_history(d, floor, keep);
     } else {
         free(value);
     }
     msg_free(&state);
-    if (!ok)
-        return 0;
-    *revision = next;
-    return 1;
+    return ok;
 }
 
-static int export_next(Document *d, const char *destination, size_t ack, Msg *snap) {
-    size_t next;
-    if (!pin_revision(d, destination, ack, &next))
-        return 0;
-    if (next == d->meta.revision) {
-        *snap = snapshot(d);
-        return 1;
-    }
-    char *path = history_path(d, next);
+static int enroll(Document *d, const char *destination) {
+    return cursor_of(d, destination) || move_cursor(d, destination, d->meta.revision);
+}
+
+static int load_retained(Document *d, size_t revision, Msg *snap) {
+    char *path = history_path(d, revision);
     int ok = disk_load(path, snap) && valid_snapshot_shape(snap) &&
-         !strcmp(snap->v[1], d->meta.name) && strtoull(snap->v[10], NULL, 10) == next;
+             !strcmp(snap->v[1], d->meta.name) && strtoull(snap->v[10], NULL, 10) == revision;
     free(path);
+    if (!ok)
+        msg_free(snap);
     return ok;
+}
+
+/* The first export pins a starting snapshot even if its response is lost.
+ * Further exports advance only on evidence of a destination ACK. */
+static int export_next(Document *d, const char *destination, size_t ack, Msg *snap) {
+    if (ack > d->meta.revision)
+        return 0;
+    size_t next = cursor_of(d, destination);
+    if (next && ack == next && next < d->meta.revision)
+        ++next;
+    /* Replay needs every snapshot since the last ACK. Without them, resume from
+     * the current one: for a new destination, after a backlog, and when this
+     * primary was itself repaired and its history belongs to an older copy. */
+    if (!next || ack > next || (next < d->meta.revision && !load_retained(d, next, snap)))
+        next = d->meta.revision;
+    if (!move_cursor(d, destination, next)) {
+        msg_free(snap);
+        return 0;
+    }
+    if (next == d->meta.revision)
+        *snap = snapshot(d);
+    return 1;
 }
 
 static Msg replica_control(const Msg *q) {

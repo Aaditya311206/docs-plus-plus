@@ -137,19 +137,28 @@ def run():
             wait_for(lambda:requests(nodes[1])>prior)
         text=f'b{i} '+text
         expected.append(f'{22+i} {text}')
-    result=a.write(name,0,(0,'overflow'))
-    assert result[:2]==['ERR','IO_ERROR'] and revision()==85,result
-    print('persistence rollback and capacity refusal',result,'revision',revision())
+    # A full window releases the blocked replica instead of refusing the write.
+    ok(a.write(name,0,(0,'overflow')))
+    text='overflow '+text
+    expected.append(f'86 {text}')
+    assert revision()==86
+    print('persistence rollback, and a full window still accepts writes')
+    # Let a transfer that was prepared before the overflow finish first.
+    prior=requests(nodes[1])
+    wait_for(lambda:requests(nodes[1])>prior+1)
     (nodes[1]/'hold').unlink()
     wait_for(current,35)
-    assert all(history(n)[1:]==expected for n in nodes)
+    resumed=expected[:-65]+expected[-1:]
+    assert history(nodes[0])[1:]==expected
+    assert history(nodes[1])[1:]==resumed
     assert not list(primary.parent.glob('*.pending.*'))
     ok(a.write(name,0,(0,'resumed')))
     text='resumed '+text
-    expected.append(f'86 {text}')
+    expected.append(f'87 {text}')
+    resumed.append(expected[-1])
     wait_for(current)
-    assert all(history(n)[1:]==expected for n in nodes)
-    print('capacity restored, exact ordered history through revision 86')
+    assert history(nodes[0])[1:]==expected and history(nodes[1])[1:]==resumed
+    print('responsive replica has every revision through 87, blocked one resumed from the newest')
     # Replay the original snapshot over the authenticated control channel.
     import socket
     with socket.create_connection(('127.0.0.1',T.ctrl2),timeout=5) as sock:
