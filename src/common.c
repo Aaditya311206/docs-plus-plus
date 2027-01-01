@@ -104,18 +104,45 @@ static uint64_t u64_decode(const unsigned char p[8]) {
         n = (n << 8) | p[i];
     return n;
 }
+/* A frame is many small fields. Sending each one separately makes Nagle hold
+ * the tail until the peer's delayed ACK, which costs about 40 ms per message. */
+typedef struct {
+    sock_t socket;
+    size_t used;
+    unsigned char data[16384];
+} SendBuffer;
+
+static int buffer_flush(SendBuffer *b) {
+    int ok = transfer(b->socket, b->data, b->used, 1);
+    b->used = 0;
+    return ok;
+}
+
+static int buffer_add(SendBuffer *b, const void *data, size_t n) {
+    if (n > sizeof(b->data) - b->used && !buffer_flush(b))
+        return 0;
+    if (n > sizeof(b->data))
+        return transfer(b->socket, (void *)data, n, 1);
+    memcpy(b->data + b->used, data, n);
+    b->used += n;
+    return 1;
+}
+
 int msg_send(sock_t s, const Msg *m) {
+    SendBuffer out;
     unsigned char p[8];
+    out.socket = s;
+    out.used = 0;
     u64_encode(p, (uint64_t)m->n);
-    if (!transfer(s, p, 8, 1))
+    if (!buffer_add(&out, p, 8))
         return 0;
     for (size_t i = 0; i < m->n; i++) {
         size_t n = strlen(m->v[i]);
         u64_encode(p, n);
-        if (!transfer(s, p, 8, 1) || !transfer(s, m->v[i], n, 1))
+        if (!buffer_add(&out, p, 8) || !buffer_add(&out, m->v[i], n))
             return 0;
     }
-    return 1;
+    return buffer_flush(&out);
 }
 typedef int (*ReadExact)(void *, void *, size_t);
 
@@ -313,6 +340,11 @@ void net_timeout(sock_t s, int seconds) {
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof(t));
 #endif
 }
+/* Frames larger than the send buffer still end in a short segment. */
+void net_low_latency(sock_t s) {
+    int yes = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, sizeof(yes));
+}
 sock_t net_connect(const char *host, const char *port) {
     struct addrinfo hint = {0}, *res = NULL, *p;
     hint.ai_family = AF_INET;
@@ -325,6 +357,7 @@ sock_t net_connect(const char *host, const char *port) {
         if (s == BAD_SOCKET)
             continue;
         net_timeout(s, 10);
+        net_low_latency(s);
         if (!connect(s, p->ai_addr, (int)p->ai_addrlen))
             break;
         net_close(s);

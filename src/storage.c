@@ -934,6 +934,7 @@ static void *accept_loop(void *arg) {
             pause_ms(100);
             continue;
         }
+        net_low_latency(s);
         Connection *c = xmalloc(sizeof(*c));
         c->socket = s;
         c->control = l->control;

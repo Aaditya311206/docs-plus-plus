@@ -954,6 +954,7 @@ int main(int argc, char **argv) {
             pause_ms(100);
             continue;
         }
+        net_low_latency(s);
         Connection *c = xmalloc(sizeof(*c));
         c->socket = s;
         char address[INET_ADDRSTRLEN];
