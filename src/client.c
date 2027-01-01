@@ -156,76 +156,101 @@ static char *multiline_text(const char *tag) {
     }
 }
 
-static void edit_file(sock_t s) {
-    Msg r = {0};
-    for (;;) {
+/* Read one line of edit mode. ETIRW, ABORT and end of input finish the edit.
+ * Returns 0 for a line that is none of those and has no content. */
+static int read_edit(Msg *q, int *done) {
+    char *line = read_line();
+    *done = 0;
+    if (!line) {
+        if (batch) client_error("Incomplete edit: input ended before ETIRW; changes discarded\n");
+        *q = message(1, "ABORT");
+        *done = 1;
+        return 1;
+    }
+    char *content = line;
+    while (*content && !isspace((unsigned char)*content))
+        content++;
+    if (!strcmp(line, "ETIRW") || !strcmp(line, "ABORT")) {
+        *q = message(1, line);
+        *done = 1;
+    } else if (!*content) {
+        client_error("Expected: <word-index> <content>, ETIRW, or ABORT\n");
+        free(line);
+        return 0;
+    } else {
+        *content++ = 0;
+        if (!strncmp(content, "<<", 2) && valid_user(content + 2)) {
+            char *value = multiline_text(content + 2);
+            if (value) {
+                *q = message(3, "INSERT", line, value);
+                free(value);
+            } else {
+                if (batch) client_error("Incomplete multiline input; changes discarded\n");
+                *q = message(1, "ABORT");
+                *done = 1;
+            }
+        } else
+            *q = message(3, "INSERT", line, content);
+    }
+    free(line);
+    return 1;
+}
+
+/* A batch script cannot react when its WRITE is refused. The lines up to ETIRW
+ * are still document text. Running them as commands could delete other files. */
+static void skip_edit(void) {
+    client_error("Edit text for the failed WRITE was discarded\n");
+    for (int done = 0; !done;) {
+        Msg ignored = {0};
+        read_edit(&ignored, &done);
+        msg_free(&ignored);
+    }
+}
+
+/* Returns 1 once the input for this edit has been read to its end. */
+static int edit_file(sock_t s) {
+    int done = 0, open = 1;
+    while (open && !done) {
         if (!batch) {
             fputs("edit> ", stdout);
             fflush(stdout);
         }
-        char *line = read_line();
-        Msg q = {0};
-        int done = 0;
-        if (!line) {
-            if (batch) client_error("Incomplete edit: input ended before ETIRW; changes discarded\n");
-            q = message(1, "ABORT");
-            done = 1;
-        } else if (!strcmp(line, "ETIRW") || !strcmp(line, "ABORT")) {
-            q = message(1, line);
-            done = 1;
+        Msg q = {0}, r = {0};
+        if (!read_edit(&q, &done))
+            continue;
+        if (msg_send(s, &q) && msg_recv(s, &r)) {
+            print_response(&r);
+            /* Storage keeps an edit open only when it rejects an argument. */
+            open = r.n < 2 || strcmp(r.v[0], "ERR") || !strcmp(r.v[1], E_INDEX) ||
+                   !strcmp(r.v[1], E_PROTOCOL);
+            if (!open && !done)
+                client_error("Edit closed; uncommitted changes were discarded\n");
         } else {
-            char *content = line;
-            while (*content && !isspace((unsigned char)*content))
-                content++;
-            if (!*content) {
-                client_error("Expected: <word-index> <content>, ETIRW, or ABORT\n");
-                free(line);
-                continue;
-            }
-            *content++ = 0;
-            if (!strncmp(content, "<<", 2) && valid_user(content + 2)) {
-                char *value = multiline_text(content + 2);
-                if (value) {
-                    q = message(3, "INSERT", line, value);
-                    free(value);
-                } else {
-                    if (batch) client_error("Incomplete multiline input; changes discarded\n");
-                    q = message(1, "ABORT");
-                    done = 1;
-                }
-            } else
-                q = message(3, "INSERT", line, content);
-        }
-        free(line);
-        int ok = msg_send(s, &q) && msg_recv(s, &r);
-        msg_free(&q);
-        if (!ok) {
             client_error("ERROR [CONNECTION_LOST]: edit connection lost; check READ before "
-                            "retrying a commit\n");
-            break;
+                         "retrying a commit\n");
+            open = 0;
         }
-        print_response(&r);
-        int fatal = r.n > 1 && !strcmp(r.v[0], "ERR") &&
-                    (!strcmp(r.v[1], E_ACCESS) || !strcmp(r.v[1], E_NOT_FOUND));
+        msg_free(&q);
         msg_free(&r);
-        if (done || fatal)
-            break;
     }
-    msg_free(&r);
+    return done;
 }
-static void direct_file(const Msg *route, const Msg *command) {
+
+/* For WRITE, returns 1 if the edit text that follows the command was read. */
+static int direct_file(const Msg *route, const Msg *command) {
     int writing = !strcmp(command->v[0], "WRITE");
     int stream = !strcmp(command->v[0], "STREAM");
     if (route->n != 4 || command->n != (writing ? 3u : 2u) ||
         (!writing && !stream && strcmp(command->v[0], "READ"))) {
         client_error("Invalid storage route\n");
-        return;
+        return 0;
     }
     sock_t s = net_connect(route->v[1], route->v[2]);
     if (s == BAD_SOCKET) {
         client_error("ERROR [SERVER_UNAVAILABLE]: cannot connect to storage server\n");
-        return;
+        return 0;
     }
+    int edited = 0;
     net_timeout(s, 120);
     Msg q = message(2, "DIRECT", route->v[3]), r = {0};
     if (writing)
@@ -242,7 +267,7 @@ static void direct_file(const Msg *route, const Msg *command) {
     if (writing) {
         print_response(&r);
         msg_free(&r);
-        edit_file(s);
+        edited = edit_file(s);
         goto done;
     }
     msg_free(&r);
@@ -281,6 +306,7 @@ done:
     msg_free(&q);
     msg_free(&r);
     net_close(s);
+    return edited;
 }
 static int hex_value(char c) {
     if (c >= '0' && c <= '9')
@@ -325,6 +351,16 @@ static void exec_output(sock_t s, Msg *r) {
         msg_free(r);
     }
     client_error("ERROR [CONNECTION_LOST]: name server disconnected during execution\n");
+}
+/* True for a WRITE line even if its arguments cannot be parsed. */
+static int starts_edit(const char *line) {
+    const char *expected = "WRITE";
+    while (isspace((unsigned char)*line))
+        line++;
+    for (; *expected; expected++, line++)
+        if (toupper((unsigned char)*line) != *expected)
+            return 0;
+    return !*line || isspace((unsigned char)*line);
 }
 int main(int argc, char **argv) {
     if (argc < 3 || argc > 5 || (argc == 5 && strcmp(argv[4], "--batch"))) {
@@ -402,9 +438,13 @@ int main(int argc, char **argv) {
         if (!line)
             break;
         q = tokens(line);
+        int unparsed_edit = !q.n && starts_edit(line);
         free(line);
-        if (!q.n)
+        if (!q.n) {
+            if (batch && unparsed_edit)
+                skip_edit();
             continue;
+        }
         for (char *p = q.v[0]; *p; p++)
             *p = (char)toupper((unsigned char)*p);
         if (!strcmp(q.v[0], "HELP")) {
@@ -426,12 +466,15 @@ int main(int argc, char **argv) {
             msg_free(&q);
             break;
         }
+        int edited = 0;
         if (r.n && !strcmp(r.v[0], "ROUTE"))
-            direct_file(&r, &q);
+            edited = direct_file(&r, &q);
         else if (!strcmp(q.v[0], "EXEC"))
             exec_output(s, &r);
         else
             print_response(&r);
+        if (batch && !edited && !strcmp(q.v[0], "WRITE"))
+            skip_edit();
         int quit = q.n == 1 && !strcmp(q.v[0], "QUIT") && is_ok(&r);
         msg_free(&q);
         msg_free(&r);

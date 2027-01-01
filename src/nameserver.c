@@ -4,6 +4,7 @@
 typedef struct {
     char *id, *host, *control, *client;
     time_t seen;
+    unsigned creating, probing; /* RPCs waiting for this server's answer. */
 } Server;
 typedef struct {
     char *name;
@@ -26,6 +27,25 @@ static uint64_t cache_clock, cache_hits, cache_misses;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static const char *secret, *data_dir;
 static char *catalog_path;
+/* RPCs run without mu, so a stalled storage server delays only requests that
+ * need it or wait for the same name. A name stays here until its answer has been applied. That
+ * keeps the operations on a file in order and its Meta alive in between. */
+static Map busy_names;
+static pthread_cond_t progress = PTHREAD_COND_INITIALIZER;
+
+static void wait_for_name(const char *name) {
+    while (map_get(&busy_names, name))
+        pthread_cond_wait(&progress, &mu);
+}
+static void release_name(const char *name) {
+    map_remove(&busy_names, name);
+    pthread_cond_broadcast(&progress);
+}
+/* A returning server's files may look outdated until it confirms them. */
+static void wait_for_inventory(const Server *s) {
+    while (s && s->probing)
+        pthread_cond_wait(&progress, &mu);
+}
 #include "folders.inc"
 #include "access_requests.inc"
 #include "acl_nm.inc"
@@ -59,6 +79,17 @@ static Meta *lookup(const char *name) {
     cache[slot] = (Cache){dupstr(name), f, cache_clock};
     return f;
 }
+/* Reserve the file at a visible path and return its storage key. Each wait can
+ * outlive a move or a delete, so the path is resolved again afterwards. */
+static char *claim_file(const char *path) {
+    const char *key;
+    while ((key = storage_key(path)) && map_get(&busy_names, key))
+        pthread_cond_wait(&progress, &mu);
+    if (!key)
+        return NULL;
+    map_put(&busy_names, key, (void *)1);
+    return dupstr(key);
+}
 static int save_catalog(void) {
     Msg m = message(1, "CATALOG1");
     size_t count = files.count;
@@ -83,6 +114,12 @@ static int save_catalog(void) {
     int ok = disk_save_catalog(catalog_path, &m);
     msg_free(&m);
     return ok;
+}
+/* Access times are informational. A full disk must not make saved documents
+ * unreadable, so a read only logs that its time could not be stored. */
+static void save_access_time(void) {
+    if (!save_catalog())
+        log_event("local", "-", "ACCESS_TIME", E_IO);
 }
 /* Both the disk catalog and storage RPCs use the same metadata fields.
  * Validate their shape before interpreting counts or installing an ACL. */
@@ -180,6 +217,8 @@ static void install_meta(Meta *fresh, int read_event) {
         free(fresh);
         return;
     }
+    /* The primary just reported a revision at least as new as the catalog's. */
+    map_remove(&stale_primaries, fresh->name);
     /* Replica reads update last access only in the catalog. A registration,
      * checkpoint, ACL change or text mutation can still carry the primary's
      * older reader at the same one-second timestamp. Only a newer read wins
@@ -207,11 +246,24 @@ static void install_meta(Meta *fresh, int read_event) {
 }
 static int alive(const Server *s) { return s && time(NULL) - s->seen <= 7; }
 #include "replica_nm.inc"
+/* Called with mu held and the file claimed. Other requests run during the RPC,
+ * so read Server fields and the catalog again afterwards. */
 static Msg ss_call(Server *s, const Msg *q) {
-    if (q->n > 3 && map_get(&stale_primaries, q->v[3]))
+    wait_for_inventory(s);
+    /* An outdated or missing primary is no reason to keep an unwanted file. */
+    if (strcmp(q->v[2], "DELETE") && map_get(&stale_primaries, q->v[3]))
         return failure(E_OFFLINE, "Primary snapshot is recovering");
     Msg r = {0};
-    if (!alive(s) || !rpc(s->host, s->control, q, &r)) {
+    int ok = alive(s);
+    if (ok) {
+        char *host = dupstr(s->host), *port = dupstr(s->control);
+        pthread_mutex_unlock(&mu);
+        ok = rpc(host, port, q, &r);
+        pthread_mutex_lock(&mu);
+        free(host);
+        free(port);
+    }
+    if (!ok) {
         msg_free(&r);
         return failure(E_OFFLINE, "Storage server is unavailable; retry after it reconnects");
     }
@@ -238,8 +290,16 @@ static int recheck_inventory(Server *server) {
         return 1;
     }
     Msg reply = {0};
-    int ok = rpc(server->host, server->control, &request, &reply) && is_ok(&reply) &&
+    char *host = dupstr(server->host), *port = dupstr(server->control);
+    server->probing++;
+    pthread_mutex_unlock(&mu);
+    int ok = rpc(host, port, &request, &reply) && is_ok(&reply) &&
              (reply.n - 1) % META_FIELDS == 0;
+    pthread_mutex_lock(&mu);
+    server->probing--;
+    pthread_cond_broadcast(&progress);
+    free(host);
+    free(port);
     msg_free(&request);
     if (ok) {
         for (size_t i = 1; i < reply.n; i += META_FIELDS) {
@@ -249,10 +309,7 @@ static int recheck_inventory(Server *server) {
                 ok = 0;
                 break;
             }
-            Meta *known = map_get(&files, live->name);
-            if (known && !strcmp(live->server, server->id) &&
-                !strcmp(known->server, server->id) && live->revision >= known->revision) {
-                map_remove(&stale_primaries, live->name);
+            if (!strcmp(live->server, server->id) && map_get(&files, live->name)) {
                 install_meta(live, 0);
             } else {
                 meta_free(live);
@@ -262,6 +319,16 @@ static int recheck_inventory(Server *server) {
     }
     msg_free(&reply);
     return ok;
+}
+/* Whether a file that the catalog does not list may join it under its own name.
+ * An untouched file with a generated key is left from a CREATE that the name
+ * server never finished, and the path it was meant for is unknown. */
+static int can_adopt(const Meta *m) {
+    int leftover = m->revision == 1 && !m->bytes && strlen(m->name) == 36 &&
+                   !strncmp(m->name, "doc-", 4) &&
+                   strspn(m->name + 4, "0123456789abcdef") == 32;
+    return !leftover && !map_get(&retired_keys, m->name) && !map_get(&busy_names, m->name) &&
+           !map_get(&folders, m->name) && !map_get(&keys_by_path, m->name);
 }
 static Msg internal(const Msg *q) {
     if (q->n < 3 || strcmp(q->v[1], secret))
@@ -307,7 +374,9 @@ static Msg internal(const Msg *q) {
             return failure(E_NOT_FOUND, "File is not assigned to this server");
         }
         install_meta(m, !edit);
-        if (!save_catalog())
+        if (!edit)
+            save_access_time();
+        else if (!save_catalog())
             return failure(E_IO, "Could not persist catalog");
         return message(1, "OK");
     }
@@ -322,12 +391,10 @@ static Msg internal(const Msg *q) {
             Meta m;
             if (!read_file_meta(q, i, &m))
                 return failure(E_PROTOCOL, "Invalid storage inventory metadata");
-            Meta *old = map_get(&files, m.name);
-            int conflict = (old && strcmp(old->server, q->v[2])) || strcmp(m.server, q->v[2]) ||
-                           !valid_name(m.name);
+            int foreign = strcmp(m.server, q->v[2]);
             meta_free(&m);
-            if (conflict)
-                return failure("NAME_CONFLICT", "A filename belongs to another storage server");
+            if (foreign)
+                return failure(E_PROTOCOL, "Inventory describes another storage server");
         }
         if (!s) {
             s = xmalloc(sizeof(*s));
@@ -353,16 +420,20 @@ static Msg internal(const Msg *q) {
             Meta *m = xmalloc(sizeof(*m));
             /* Validated in the first pass before changing the server record. */
             meta_read(q, i, m);
-            if (map_get(&retired_keys, m->name)) {
+            Meta *known = map_get(&files, m->name);
+            /* An unfinished CREATE or an old disk image can leave a file whose
+             * name now belongs to something else. Leave it on that disk. It
+             * must not keep the server's other documents offline. */
+            if (known ? strcmp(known->server, s->id) : !can_adopt(m)) {
+                if (!map_get(&retired_keys, m->name)) {
+                    char *note = format("Ignored %s: unfinished CREATE or name in use", m->name);
+                    log_event(s->id, "-", "REGISTER", note);
+                    free(note);
+                }
                 meta_free(m);
                 free(m);
                 continue;
             }
-            Meta *known = map_get(&files, m->name);
-            if (known && known->revision > m->revision)
-                map_put(&stale_primaries, m->name, (void *)1);
-            else
-                map_remove(&stale_primaries, m->name);
             install_meta(m, 0);
         }
         if (!recheck_inventory(s))
@@ -394,6 +465,74 @@ static char *info_text(const Meta *m) {
                   (unsigned long long)m->created, (unsigned long long)m->modified,
                   (unsigned long long)m->accessed, m->last_user, m->owner, m->acl, m->server,
                   alive(s) ? "online" : "offline", (unsigned long long)m->revision);
+}
+static Server *least_loaded_server(void) {
+    Server *best = NULL;
+    size_t min = SIZE_MAX;
+    for (size_t b = 0; b < servers.capacity; b++)
+        for (Entry *e = servers.bucket[b]; e; e = e->next) {
+            Server *s = e->value;
+            if (!alive(s))
+                continue;
+            size_t count = s->creating;
+            for (size_t k = 0; k < files.capacity; k++)
+                for (Entry *f = files.bucket[k]; f; f = f->next)
+                    if (!strcmp(((Meta *)f->value)->server, s->id))
+                        count++;
+            if (count < min) {
+                min = count;
+                best = s;
+            }
+        }
+    return best;
+}
+static Msg create_file(const char *path, const char *user) {
+    wait_for_name(path);
+    if (storage_key(path) || map_get(&folders, path))
+        return failure("ALREADY_EXISTS", "Name already in use");
+    if (!parent_exists(path))
+        return failure(E_NOT_FOUND, "Parent folder does not exist");
+    Server *best = least_loaded_server();
+    if (!best)
+        return failure(E_OFFLINE, "No storage server is online");
+    /* Storage knows a file by one permanent key. A file in a folder, or one
+     * that reuses an old name, cannot use its visible name for that. */
+    char key[256];
+    int generated = strchr(path, '/') || map_get(&files, path) || map_get(&retired_keys, path);
+    snprintf(key, sizeof(key), "%s", path);
+    while (generated) {
+        char id[33];
+        random_hex(id);
+        snprintf(key, sizeof(key), "doc-%s", id);
+        if (!map_get(&files, key) && !storage_key(key) && !map_get(&retired_keys, key))
+            break;
+    }
+    map_put(&busy_names, path, (void *)1);
+    map_put(&busy_names, key, (void *)1);
+    best->creating++;
+    Msg request = control_msg("CREATE", key, user);
+    Msg reply = ss_call(best, &request);
+    msg_free(&request);
+    best->creating--;
+    release_name(key);
+    release_name(path);
+    Meta *fresh = xmalloc(sizeof(*fresh));
+    if (!is_ok(&reply) || !read_file_meta(&reply, 1, fresh)) {
+        free(fresh);
+        if (!is_ok(&reply))
+            return reply;
+        msg_free(&reply);
+        return failure(E_PROTOCOL, "Invalid storage metadata");
+    }
+    msg_free(&reply);
+    /* Publish both together. A catalog that names a path without its file,
+     * saved by another request in between, would be refused at startup. */
+    install_meta(fresh, 0);
+    set_alias(key, path);
+    if (!save_catalog())
+        return failure(E_IO, "Storage succeeded but name-server catalog could not be "
+                             "saved; retry registration");
+    return message(2, "OK", "File created");
 }
 static Msg client_request(const Msg *q, const char *user) {
     if (!q->n)
@@ -468,51 +607,6 @@ static Msg client_request(const Msg *q, const char *user) {
                        "Provide a valid filename (1..255 printable ASCII characters, no slashes)");
     const char *name = q->v[1];
     Meta *m = lookup(name);
-    if (!strcmp(op, "CREATE")) {
-        if (q->n != 2)
-            return failure(E_PROTOCOL, "Usage: CREATE filename");
-        if (m)
-            return failure("ALREADY_EXISTS", "Filename already exists");
-        Server *best = NULL;
-        size_t min = SIZE_MAX;
-        for (size_t b = 0; b < servers.capacity; b++)
-            for (Entry *e = servers.bucket[b]; e; e = e->next) {
-                Server *s = e->value;
-                if (!alive(s))
-                    continue;
-                size_t count = 0;
-                for (size_t k = 0; k < files.capacity; k++)
-                    for (Entry *f = files.bucket[k]; f; f = f->next)
-                        if (!strcmp(((Meta *)f->value)->server, s->id))
-                            count++;
-                if (count < min) {
-                    min = count;
-                    best = s;
-                }
-            }
-        if (!best)
-            return failure(E_OFFLINE, "No storage server is online");
-        Msg c = control_msg("CREATE", name, user);
-        Msg r = ss_call(best, &c);
-        msg_free(&c);
-        if (is_ok(&r)) {
-            Meta *fresh = xmalloc(sizeof(*fresh));
-            if (!read_file_meta(&r, 1, fresh)) {
-                free(fresh);
-                msg_free(&r);
-                return failure(E_PROTOCOL, "Invalid storage metadata");
-            }
-            install_meta(fresh, 0);
-            if (!save_catalog()) {
-                msg_free(&r);
-                return failure(E_IO, "Storage succeeded but name-server catalog could not be "
-                                     "saved; retry registration");
-            }
-            msg_free(&r);
-            return message(2, "OK", "File created");
-        }
-        return r;
-    }
     if (!m)
         return failure(E_NOT_FOUND, "File does not exist");
     if (!strcmp(op, "ADDACCESS") || !strcmp(op, "REMACCESS"))
@@ -580,7 +674,7 @@ static Msg client_request(const Msg *q, const char *user) {
         }
         if (r.n >= 2 && !strcmp(r.v[1], E_OFFLINE) && strcmp(op, "WRITE")) {
             msg_free(&r);
-            return route_copy(m, user, op);
+            return route_copy(name, m->revision, user, op);
         }
         return r;
     }
@@ -596,9 +690,13 @@ static Msg client_request(const Msg *q, const char *user) {
         Msg c = control_msg(op, name, user);
         Msg r = ss_call(s, &c);
         msg_free(&c);
-        if (is_ok(&r)) {
+        /* Storage without the file has already run a DELETE whose reply was
+         * lost. Finish it here, or the name could never be used again. */
+        int gone = !strcmp(op, "DELETE") && r.n > 1 && !strcmp(r.v[1], E_NOT_FOUND);
+        if (is_ok(&r) || gone) {
             if (!strcmp(op, "DELETE")) {
                 forget_copies(name);
+                forget_permits(name);
                 map_put(&retired_keys, name, (void *)1);
                 forget_requests(name);
                 cache_clear();
@@ -637,6 +735,35 @@ static int client_command(const char *op) {
     return checkpoint_command(op) || is_inbox_command(op);
 }
 
+static Msg move_file(const char *path, const char *dest, const char *user) {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    char *next = !strcmp(dest, "/") ? dupstr(base) : format("%s/%s", dest, base);
+    wait_for_name(next); /* A CREATE in progress may be taking this path. */
+    const char *key = storage_key(path);
+    Meta *m = key ? map_get(&files, key) : NULL;
+    Msg reply;
+    if (!m) {
+        reply = failure(E_NOT_FOUND, "File does not exist");
+    } else if (strcmp(m->owner, user)) {
+        reply = failure(E_ACCESS, "Only the owner can move a file");
+    } else if (strcmp(dest, "/") && !map_get(&folders, dest)) {
+        reply = failure(E_NOT_FOUND, "Destination folder does not exist");
+    } else if (storage_key(next) || map_get(&folders, next)) {
+        reply = failure("ALREADY_EXISTS", "Destination is occupied");
+    } else {
+        set_alias(m->name, next);
+        if (save_catalog()) {
+            reply = message(2, "OK", "File moved");
+        } else {
+            set_alias(m->name, path);
+            reply = failure(E_IO, "Could not save move");
+        }
+    }
+    free(next);
+    return reply;
+}
+
 /* Translate a public path once while holding the catalog mutex. The storage
  * key remains stable across moves, so open transactions and ACLs follow it. */
 static Msg path_request(Msg *q, const char *user) {
@@ -661,11 +788,11 @@ static Msg path_request(Msg *q, const char *user) {
     char *path = q->v[1];
     if (!valid_path(path))
         return failure(E_PROTOCOL, "Use a relative path with a filename in every component");
-    const char *key = storage_key(path);
     if (!strcmp(op, "CREATEFOLDER")) {
         if (q->n != 2)
             return failure(E_PROTOCOL, "Usage: CREATEFOLDER folder/path");
-        if (key || map_get(&folders, path))
+        wait_for_name(path);
+        if (storage_key(path) || map_get(&folders, path))
             return failure("ALREADY_EXISTS", "Name already in use");
         if (!parent_exists(path))
             return failure(E_NOT_FOUND, "Parent folder does not exist");
@@ -677,63 +804,24 @@ static Msg path_request(Msg *q, const char *user) {
         }
         return message(2, "OK", "Folder created");
     }
-    if (!strcmp(op, "MOVE")) {
-        if (q->n != 3)
-            return failure(E_PROTOCOL, "Usage: MOVE file destination-folder");
-        Meta *m = key ? map_get(&files, key) : NULL;
-        if (!m)
-            return failure(E_NOT_FOUND, "File does not exist");
-        if (strcmp(m->owner, user))
-            return failure(E_ACCESS, "Only the owner can move a file");
-        const char *dest = q->v[2];
-        if (strcmp(dest, "/") && !map_get(&folders, dest))
-            return failure(E_NOT_FOUND, "Destination folder does not exist");
-        const char *base = strrchr(path, '/');
-        base = base ? base + 1 : path;
-        char *next = !strcmp(dest, "/") ? dupstr(base) : format("%s/%s", dest, base);
-        if (storage_key(next) || map_get(&folders, next)) {
-            free(next);
-            return failure("ALREADY_EXISTS", "Destination is occupied");
-        }
-        set_alias(m->name, next);
-        int saved = save_catalog();
-        if (!saved)
-            set_alias(m->name, path);
-        free(next);
-        return saved ? message(2, "OK", "File moved") : failure(E_IO, "Could not save move");
-    }
-    if (!strcmp(op, "CREATE")) {
-        if (q->n != 2)
-            return failure(E_PROTOCOL, "Usage: CREATE file");
-        if (key || map_get(&folders, path))
-            return failure("ALREADY_EXISTS", "Name already in use");
-        if (!parent_exists(path))
-            return failure(E_NOT_FOUND, "Parent folder does not exist");
-        if (!strchr(path, '/') && !map_get(&files, path) && !map_get(&retired_keys, path))
-            return client_request(q, user);
-        char id[33];
-        char generated[50];
-        do {
-            random_hex(id);
-            snprintf(generated, sizeof(generated), "doc-%s", id);
-        } while (map_get(&files, generated) || storage_key(generated) ||
-                 map_get(&retired_keys, generated));
-        set_alias(generated, path);
-        q->v[1] = generated;
-        Msg reply = client_request(q, user);
-        q->v[1] = path;
-        if (!is_ok(&reply) && !map_get(&files, generated))
-            forget_alias(generated);
-        return reply;
-    }
+    if (!strcmp(op, "MOVE"))
+        return q->n == 3 ? move_file(path, q->v[2], user)
+                         : failure(E_PROTOCOL, "Usage: MOVE file destination-folder");
+    if (!strcmp(op, "CREATE"))
+        return q->n == 2 ? create_file(path, user) : failure(E_PROTOCOL, "Usage: CREATE file");
+    /* INFO and access requests only read or extend the catalog, so they answer
+     * at once even while another request on the same file waits for storage. */
+    int claim = strcmp(op, "INFO") && !is_inbox_command(op);
+    const char *current = storage_key(path);
+    char *key = claim ? claim_file(path) : current ? dupstr(current) : NULL;
     if (!key)
         return failure(E_NOT_FOUND, "File does not exist");
-    /* The DELETE handler frees the alias as part of its catalog update. */
-    char *copy = dupstr(key);
-    q->v[1] = copy;
+    q->v[1] = key;
     Msg reply = client_request(q, user);
     q->v[1] = path;
-    free(copy);
+    if (claim)
+        release_name(key);
+    free(key);
     return reply;
 }
 
@@ -741,7 +829,7 @@ static Msg path_request(Msg *q, const char *user) {
 static void execute_file(sock_t socket, const char *peer, const Msg *q, const char *user) {
     Msg reply = {0};
     pthread_mutex_lock(&mu);
-    const char *key = q->n == 2 ? storage_key(q->v[1]) : NULL;
+    char *key = q->n == 2 ? claim_file(q->v[1]) : NULL;
     Meta *file = key ? lookup(key) : NULL;
     if (q->n != 2) {
         reply = failure(E_PROTOCOL, "Usage: EXEC filename");
@@ -765,14 +853,14 @@ static void execute_file(sock_t socket, const char *peer, const Msg *q, const ch
                     reply = failure(E_PROTOCOL, "Invalid storage metadata");
                 } else {
                     install_meta(latest, 1);
-                    if (!save_catalog()) {
-                        msg_free(&reply);
-                        reply = failure(E_IO, "Could not save access metadata");
-                    }
+                    save_access_time();
                 }
             }
         }
     }
+    if (key)
+        release_name(key);
+    free(key);
     pthread_mutex_unlock(&mu);
     if (is_ok(&reply))
         isolated_exec(socket, reply.v[META_FIELDS + 1], peer, user);
@@ -954,6 +1042,7 @@ int main(int argc, char **argv) {
             pause_ms(100);
             continue;
         }
+        net_low_latency(s);
         Connection *c = xmalloc(sizeof(*c));
         c->socket = s;
         char address[INET_ADDRSTRLEN];

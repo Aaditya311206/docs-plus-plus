@@ -25,7 +25,7 @@ bin/nameserver$(EXT): src/nameserver.c src/isolated_exec.c src/common.c src/comm
 bin/common_tests$(EXT): tests/common_tests.c src/common.c src/common.h | bin
 	$(CC) $(CFLAGS) src/common.c $< -o $@ $(LDLIBS)
 test: all
-	$(PYTHON) -B tests/integration.py
+	cd tests && $(PYTHON) -B -m unittest -v integration reliability
 demo: all
 	$(PYTHON) -B demo.py
 clean:

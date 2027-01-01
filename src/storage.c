@@ -104,24 +104,78 @@ static char *history_path(Document *d, uint64_t revision) {
     return format("%s.pending.%u", d->path, (unsigned)(revision % HISTORY_SLOTS));
 }
 
-static int load_cursors(Document *d, Msg *state, uint64_t *floor) {
+/* Cursors only order the replay of older snapshots. If they cannot be trusted,
+ * forget them and let every destination resume from the current snapshot. */
+static Msg load_cursors(Document *d, uint64_t *floor) {
+    Msg state = {0};
     char *path = format("%s.cursors", d->path);
     FILE *f = fopen(path, "rb");
     int ok = !f && errno == ENOENT;
     if (f) {
         fclose(f);
-        ok = disk_load(path, state) && state->n && !(state->n % 2);
+        ok = disk_load(path, &state) && !(state.n % 2);
     }
     free(path);
     *floor = d->meta.revision;
-    for (size_t i = 0; ok && i < state->n; i += 2) {
+    for (size_t i = 0; ok && i < state.n; i += 2) {
         size_t next;
-        ok = valid_user(state->v[i]) && parse_index(state->v[i + 1], &next) &&
+        ok = valid_user(state.v[i]) && parse_index(state.v[i + 1], &next) &&
              next && next <= d->meta.revision;
         if (ok && next < *floor)
             *floor = next;
     }
+    if (!ok) {
+        log_event("local", "-", "REPLICATION_CURSORS", "Reset; replicas resume from a current snapshot");
+        msg_free(&state);
+        *floor = d->meta.revision;
+    }
+    return state;
+}
+
+static int save_cursors(Document *d, const Msg *state) {
+    char *path = format("%s.cursors", d->path);
+    int ok = state->n ? disk_save_catalog(path, state) : !remove(path) || errno == ENOENT;
+    free(path);
     return ok;
+}
+
+/* Delete the retained snapshots of revisions from <= n < to. */
+static void drop_history(Document *d, uint64_t from, uint64_t to) {
+    if (to > from + HISTORY_SLOTS)
+        from = to - HISTORY_SLOTS;
+    for (; from < to; ++from) {
+        char *path = history_path(d, from);
+        if (remove(path) && errno != ENOENT)
+            log_event("local", "-", "REPLICATION_CLEANUP", E_IO);
+        free(path);
+    }
+}
+
+/* Replicas install whole snapshots, so one that falls out of the window loses
+ * nothing by resuming from the current state. Waiting for it instead would let
+ * a single absent replica stop every operation on a healthy primary. */
+static int release_laggards(Document *d, Msg *state, uint64_t floor) {
+    uint64_t oldest = d->meta.revision - HISTORY_SLOTS + 1, keep = d->meta.revision;
+    for (size_t i = 0; i < state->n;) {
+        size_t pinned = 0;
+        parse_index(state->v[i + 1], &pinned);
+        if (pinned >= oldest) {
+            if (pinned < keep)
+                keep = pinned;
+            i += 2;
+            continue;
+        }
+        log_event("local", "-", "REPLICATION_BACKLOG", "Replica will resume from a current snapshot");
+        free(state->v[i]);
+        free(state->v[i + 1]);
+        state->n -= 2;
+        state->v[i] = state->v[state->n];
+        state->v[i + 1] = state->v[state->n + 1];
+    }
+    if (!save_cursors(d, state))
+        return 0;
+    drop_history(d, floor, keep);
+    return 1;
 }
 
 /* The previous .doc is immutable because disk_save_catalog replaces by rename.
@@ -129,17 +183,13 @@ static int load_cursors(Document *d, Msg *state, uint64_t *floor) {
 static int retain_previous(Document *d) {
     if (d->meta.revision == 1)
         return 1;
-    Msg state = {0};
     uint64_t floor;
-    int ok = load_cursors(d, &state, &floor);
+    Msg state = load_cursors(d, &floor);
+    int ok = d->meta.revision - floor < HISTORY_SLOTS || release_laggards(d, &state, floor);
     int enrolled = state.n != 0;
     msg_free(&state);
     if (!ok || !enrolled)
         return ok;
-    if (d->meta.revision - floor >= HISTORY_SLOTS) {
-        log_event("local", "-", "REPLICATION_BACKLOG", E_IO);
-        return 0;
-    }
     char *path = history_path(d, d->meta.revision - 1);
     ok = !remove(path) || errno == ENOENT;
 #ifdef _WIN32
@@ -152,17 +202,10 @@ static int retain_previous(Document *d) {
 }
 
 static void discard_history(Document *d) {
-    char *path = format("%s.cursors", d->path);
-    int absent = remove(path) && errno == ENOENT;
-    free(path);
-    if (absent)
-        return;
-    for (unsigned i = 0; i < HISTORY_SLOTS; ++i) {
-        path = history_path(d, i);
-        if (remove(path) && errno != ENOENT)
-            log_event("local", "-", "REPLICATION_CLEANUP", E_IO);
-        free(path);
-    }
+    Msg none = {0};
+    if (!save_cursors(d, &none))
+        log_event("local", "-", "REPLICATION_CLEANUP", E_IO);
+    drop_history(d, 0, HISTORY_SLOTS);
 }
 
 static int save_document(Document *d) {
@@ -213,6 +256,15 @@ static void free_document(Document *d) {
     msg_free(&d->checkpoints);
     free(d);
 }
+/* Keeps the document when its file cannot be removed. */
+static int remove_document(Document *d) {
+    if (remove(d->path))
+        return 0;
+    discard_history(d);
+    map_remove(&documents, d->meta.name);
+    free_document(d);
+    return 1;
+}
 static Document *document_from_snapshot(const char *path, const Msg *record) {
     Document *doc = xmalloc(sizeof(*doc));
     meta_read(record, 1, &doc->meta);
@@ -261,7 +313,10 @@ static int notify_meta(const Msg *meta, int edit) {
     if (edit)
         msg_add(&q, "EDIT");
     int confirmed = rpc(nm_host, nm_port, &q, &r) && is_ok(&r);
-    if (!confirmed) {
+    /* NOT_FOUND means the file was deleted while this update was on its way.
+     * The registration is still valid and serves every other document. */
+    int deleted = r.n > 1 && !strcmp(r.v[1], E_NOT_FOUND);
+    if (!confirmed && !deleted) {
         pthread_mutex_lock(&mu);
         registered = 0;
         ++registration_epoch;
@@ -408,8 +463,14 @@ static Msg control(const Msg *q) {
     if (!strcmp(op, "CREATE")) {
         if (q->n != 5 || !valid_name(q->v[3]) || !valid_user(q->v[4]))
             return failure(E_PROTOCOL, "CREATE requires filename and owner");
-        if (d)
-            return failure("ALREADY_EXISTS", "Filename already exists");
+        if (d) {
+            /* The coordinator only creates names missing from its catalog. An
+             * untouched file is left over from a create whose reply was lost. */
+            if (d->meta.revision != 1 || *d->text || d->locks)
+                return failure("ALREADY_EXISTS", "Filename already exists");
+            if (!remove_document(d))
+                return failure(E_IO, "Could not replace an unconfirmed document");
+        }
         d = xmalloc(sizeof(*d));
         meta_init(&d->meta, q->v[3], q->v[4], server_id);
         d->text = dupstr("");
@@ -433,11 +494,8 @@ static Msg control(const Msg *q) {
             return failure(E_ACCESS, "Only the owner may delete a file");
         if (d->locks)
             return failure(E_LOCKED, "A sentence is being edited");
-        if (remove(d->path))
+        if (!remove_document(d))
             return failure(E_IO, "Could not remove document");
-        discard_history(d);
-        map_remove(&documents, d->meta.name);
-        free_document(d);
         return message(2, "OK", "Deleted");
     }
     if (!strcmp(op, "PREPARE")) {
@@ -486,7 +544,7 @@ static Msg control(const Msg *q) {
         if (q->n != 5)
             return failure(E_PROTOCOL, "FETCH requires filename and user");
         if (!touch(d, q->v[4]))
-            return failure(E_IO, "Could not persist access metadata");
+            log_event("local", q->v[4], "ACCESS_TIME", E_IO);
         Msg r = meta_response(d);
         msg_add(&r, d->text);
         return r;
@@ -713,11 +771,13 @@ static void direct(sock_t s, const char *peer, const Msg *q) {
     else if (!strcmp(t->op, "WRITE")) {
         r = acquire(t->name, q->v[2], &txn, &draft);
         locked = is_ok(&r);
-    } else if (!touch(d, t->user))
-        r = failure(E_IO, "Could not persist access metadata");
-    else {
+    } else {
+        /* A full or read-only disk must not make saved documents unreadable. */
+        if (touch(d, t->user))
+            meta_add(&update, &d->meta);
+        else
+            log_event(peer, t->user, "ACCESS_TIME", E_IO);
         text = dupstr(d->text);
-        meta_add(&update, &d->meta);
         r = message(2, "OK", t->op);
     }
     pthread_mutex_unlock(&mu);
@@ -934,6 +994,7 @@ static void *accept_loop(void *arg) {
             pause_ms(100);
             continue;
         }
+        net_low_latency(s);
         Connection *c = xmalloc(sizeof(*c));
         c->socket = s;
         c->control = l->control;
@@ -986,9 +1047,9 @@ static void *registration_loop(void *unused) {
             ok = r.n >= 2 && !(r.n % 2);
             for (size_t i = 2; ok && i < r.n; i += 2) {
                 Document *doc = map_get(&documents, r.v[i]);
-                size_t pinned;
-                ok = doc && valid_user(r.v[i + 1]) &&
-                     pin_revision(doc, r.v[i + 1], 0, &pinned);
+                ok = doc && valid_user(r.v[i + 1]);
+                if (ok && !enroll(doc, r.v[i + 1]))
+                    log_event("local", "-", "REPLICATION_CURSORS", E_IO);
             }
         }
         registered = ok && !superseded;

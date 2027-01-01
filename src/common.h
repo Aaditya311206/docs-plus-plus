@@ -27,6 +27,8 @@ typedef SOCKET sock_t;
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <signal.h>
 #include <fcntl.h>
@@ -69,6 +71,7 @@ sock_t net_connect(const char *host, const char *port);
 sock_t net_listen(const char *host, const char *port);
 void net_close(sock_t s);
 void net_timeout(sock_t s, int seconds);
+void net_low_latency(sock_t s);
 void pause_ms(unsigned ms);
 int rpc(const char *host, const char *port, const Msg *q, Msg *r);
 void random_hex(char out[33]);

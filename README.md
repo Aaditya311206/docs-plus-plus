@@ -10,7 +10,7 @@ The recording uses the real `make demo` transcript, with lock prompts shortened 
 
 ## Run the demo on Ubuntu
 
-From a clean clone, use GCC with C17 and pthreads, GNU Make, Python 3 with its standard library, loopback TCP and a temporary filesystem supporting hard links. Tested on native Ubuntu 26.04 with GCC 15.2, Make 4.4 and Python 3.14.
+From a clean clone, use GCC with C17 and pthreads, GNU Make, Python 3.11 or later with its standard library, loopback TCP and a temporary filesystem supporting hard links. Tested on native Ubuntu 24.04 with GCC 13.3, Make 4.3 and Python 3.12. An earlier release was tested on Ubuntu 26.04 with GCC 15.2, Make 4.4 and Python 3.14.
 
 ```sh
 make -j4 all
@@ -18,7 +18,7 @@ make demo
 make test
 ```
 
-The demo starts one Name Server, two storage servers and two compiled clients. It checks the merged text and undo, then tries a separate multiline EXEC example. The editing demo works even if that last command reports `EXEC_UNAVAILABLE`. The ordinary suite runs 50 tests and permits a checked refusal. Demo and test processes clean up their temporary data. Run `make clean` to remove the Makefile build products.
+The demo starts one Name Server, two storage servers and two compiled clients. It checks the merged text and undo, then tries a separate multiline EXEC example. The editing demo works even if that last command reports `EXEC_UNAVAILABLE`. The ordinary suite runs 64 tests and permits a checked refusal. Fourteen of them [inject faults](#when-something-breaks). Demo and test processes clean up their temporary data. Run `make clean` to remove the Makefile build products.
 
 ## Try both clients
 
@@ -61,7 +61,25 @@ flowchart LR
 - **Concurrency.** The primary locks one sentence per draft. Readers see committed bytes. A conflicting writer gets `LOCKED`. A successful `ETIRW` publishes the edit atomically and saves one file-wide undo point for any writer.
 - **Permissions.** The Name Server persists grants and revocations even when storage is offline. Storage needs a commit permit under the current policy. A prior revocation prevents publication. An outstanding permit fences conflicting ACL changes.
 - **Recovery.** Stores reload snapshots and register their inventory after restart. A current replica can serve reads or repair a stale primary. Writes require the primary. The demo uses processes on one machine and cannot protect against loss of that machine.
-- **Replication.** A write waits for local persistence and metadata confirmation. Replicas catch up independently in revision order. Hard links retain a 64-revision window per document, including the live state. An offline replica can fill it and cause `IO_ERROR`. Losing the primary volume before delivery can lose acknowledged edits.
+- **Replication.** A write waits for local persistence and metadata confirmation. Replicas catch up independently in revision order. Hard links retain a 64-revision window per document, including the live state. A replica that falls out of the window resumes from the newest snapshot, so it cannot hold up the primary. Losing the primary volume before delivery can lose acknowledged edits.
+
+- **Isolation.** The Name Server releases its lock during every storage call and reserves only the file's name. A stalled storage server delays requests for its own files, and any new file placed on it before its heartbeat expires. Everything else proceeds.
+
+## When something breaks
+
+Each row is a test in [`tests/reliability.py`](tests/reliability.py) that runs real processes and injects the fault.
+
+| Fault | Result |
+| --- | --- |
+| A replica is offline for more than 64 revisions | Reads and writes continue. The replica catches up when it returns. |
+| A storage server stalls | Requests for other files are answered as usual. |
+| The reply to a CREATE or DELETE is lost | Repeating the command finishes it. The name stays usable. |
+| The Name Server is killed during a CREATE | It restarts with a consistent catalog. The unfinished file stays hidden. |
+| A primary comes back from an old backup | A current replica repairs it, and replication continues. |
+| A file is deleted while another client reads it | The reader gets its text. Other documents stay available. |
+| A data directory cannot be written, as on a full disk | Saved documents stay readable. Writes fail with `IO_ERROR` and change nothing. |
+
+`python3 -B tests/chaos.py` combines them at random. Ten clients compete for a few names while servers are killed and replies are lost. It then checks the restarted cluster.
 
 The coordinator is a single point of failure. Clients self-identify by username and TCP is unencrypted. Use a trusted loopback environment.
 
@@ -69,18 +87,24 @@ The coordinator is a single point of failure. Clients self-identify by username 
 
 The Name Server runs authorized text under isolated BusyBox `sh`, with limited shell compatibility compared with Bash. It requires bubblewrap, static BusyBox, unprivileged namespaces, permitted clone3 placement and an existing delegated cgroup v2 task controller. Concurrent workers share a 256-task ceiling. Missing containment fails closed.
 
-Follow the [worker setup](docs/EXEC.md#linux-task-budget) before running `DOCSPP_REQUIRE_EXEC=1 make test`. Native strict and strict UBSan runs each passed 50/50 on matching inputs. The ordinary CI jobs allow fallback and do not establish strict isolation.
+Follow the [worker setup](docs/EXEC.md#linux-task-budget) before running `DOCSPP_REQUIRE_EXEC=1 make test`. Native strict and strict UBSan runs each passed 64/64 on Ubuntu 24.04. The ordinary CI jobs allow fallback and do not establish strict isolation.
 
-## Historical measurements
+## Measurements
 
-Each comparison used 960 files, three stores and four clients. Two trials per build each ran 48 writes and 144 exact reads. The numbers are mean operations per second on one Ubuntu laptop.
+Each comparison used 960 files, three stores and four clients. Every trial ran 48 writes and 144 exact reads. The numbers are operations per second on one Ubuntu laptop.
 
 | Independent change | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| Skip redundant replica discovery | 29.81 | 51.03 | +71.2% |
-| Retain and replay each revision | 58.69 | 57.32 | −2.3% |
+| This release, all changes | 54.8 | 96.3 | +76% |
+| This release, only the single-send change | 54.8 | 108.2 | +97% |
+| Skip redundant replica discovery (earlier release) | 29.81 | 51.03 | +71.2% |
+| Retain and replay each revision (earlier release) | 58.69 | 57.32 | −2.3% |
 
-These experiments used different baselines. Short runs with twelve active files leave sustained capacity open. Full metadata rewrites, eager document loading and coordinator lock contention remain limitations.
+The first two rows are medians of six trials per build with `python3 -B tests/benchmark.py`. The builds took turns in rotating order on a laptop that was also in normal use, so the trials vary widely. They ranged from 45 to 59 before, 50 to 115 with all changes and 34 to 114 with the single-send change.
+
+The speedup comes from sending each message in one piece. Messages used to leave in several small TCP segments, and the receiver's delayed acknowledgment added about 40 ms to every command. Releasing the lock during storage calls shows no throughput gain with healthy servers. Its purpose is that a stalled server no longer blocks the others. The two earlier rows are means of two trials.
+
+These experiments used different baselines. Short runs with twelve active files leave sustained capacity open. Full metadata rewrites under the coordinator lock and eager document loading remain limitations.
 
 [Client and platform guide](docs/GUIDE.md) · [Protocol](docs/PROTOCOL.md) · [Testing and measurements](docs/TESTING.md) · [Requirements](docs/REQUIREMENTS.md)
 
