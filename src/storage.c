@@ -256,6 +256,15 @@ static void free_document(Document *d) {
     msg_free(&d->checkpoints);
     free(d);
 }
+/* Keeps the document when its file cannot be removed. */
+static int remove_document(Document *d) {
+    if (remove(d->path))
+        return 0;
+    discard_history(d);
+    map_remove(&documents, d->meta.name);
+    free_document(d);
+    return 1;
+}
 static Document *document_from_snapshot(const char *path, const Msg *record) {
     Document *doc = xmalloc(sizeof(*doc));
     meta_read(record, 1, &doc->meta);
@@ -304,7 +313,10 @@ static int notify_meta(const Msg *meta, int edit) {
     if (edit)
         msg_add(&q, "EDIT");
     int confirmed = rpc(nm_host, nm_port, &q, &r) && is_ok(&r);
-    if (!confirmed) {
+    /* NOT_FOUND means the file was deleted while this update was on its way.
+     * The registration is still valid and serves every other document. */
+    int deleted = r.n > 1 && !strcmp(r.v[1], E_NOT_FOUND);
+    if (!confirmed && !deleted) {
         pthread_mutex_lock(&mu);
         registered = 0;
         ++registration_epoch;
@@ -451,8 +463,14 @@ static Msg control(const Msg *q) {
     if (!strcmp(op, "CREATE")) {
         if (q->n != 5 || !valid_name(q->v[3]) || !valid_user(q->v[4]))
             return failure(E_PROTOCOL, "CREATE requires filename and owner");
-        if (d)
-            return failure("ALREADY_EXISTS", "Filename already exists");
+        if (d) {
+            /* The coordinator only creates names missing from its catalog. An
+             * untouched file is left over from a create whose reply was lost. */
+            if (d->meta.revision != 1 || *d->text || d->locks)
+                return failure("ALREADY_EXISTS", "Filename already exists");
+            if (!remove_document(d))
+                return failure(E_IO, "Could not replace an unconfirmed document");
+        }
         d = xmalloc(sizeof(*d));
         meta_init(&d->meta, q->v[3], q->v[4], server_id);
         d->text = dupstr("");
@@ -476,11 +494,8 @@ static Msg control(const Msg *q) {
             return failure(E_ACCESS, "Only the owner may delete a file");
         if (d->locks)
             return failure(E_LOCKED, "A sentence is being edited");
-        if (remove(d->path))
+        if (!remove_document(d))
             return failure(E_IO, "Could not remove document");
-        discard_history(d);
-        map_remove(&documents, d->meta.name);
-        free_document(d);
         return message(2, "OK", "Deleted");
     }
     if (!strcmp(op, "PREPARE")) {
@@ -529,7 +544,7 @@ static Msg control(const Msg *q) {
         if (q->n != 5)
             return failure(E_PROTOCOL, "FETCH requires filename and user");
         if (!touch(d, q->v[4]))
-            return failure(E_IO, "Could not persist access metadata");
+            log_event("local", q->v[4], "ACCESS_TIME", E_IO);
         Msg r = meta_response(d);
         msg_add(&r, d->text);
         return r;
@@ -756,11 +771,13 @@ static void direct(sock_t s, const char *peer, const Msg *q) {
     else if (!strcmp(t->op, "WRITE")) {
         r = acquire(t->name, q->v[2], &txn, &draft);
         locked = is_ok(&r);
-    } else if (!touch(d, t->user))
-        r = failure(E_IO, "Could not persist access metadata");
-    else {
+    } else {
+        /* A full or read-only disk must not make saved documents unreadable. */
+        if (touch(d, t->user))
+            meta_add(&update, &d->meta);
+        else
+            log_event(peer, t->user, "ACCESS_TIME", E_IO);
         text = dupstr(d->text);
-        meta_add(&update, &d->meta);
         r = message(2, "OK", t->op);
     }
     pthread_mutex_unlock(&mu);
