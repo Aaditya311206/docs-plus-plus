@@ -1,15 +1,20 @@
-"""Run a local NM + two storage servers; Ctrl+C stops this cluster."""
+"""Run a local NM + two storage servers; Ctrl+C or SIGTERM stops this cluster."""
 import argparse
 import os
 from pathlib import Path
 import secrets
 import shlex
+import signal
 import socket
 import subprocess
 import sys
 import time
 
 ROOT = Path(__file__).resolve().parent
+STOP_SIGNALS = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
+
+def stop(signum, frame):
+    raise KeyboardInterrupt
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -67,6 +72,9 @@ def main():
             time.sleep(0.05)
         raise RuntimeError(f"{label} did not become ready; see {data / (label + '-console.log')}")
 
+    # Closing the terminal or a plain kill must not leave servers holding the ports.
+    for number in STOP_SIGNALS:
+        signal.signal(number, stop)
     try:
         start("nameserver", [args.port, data / "nm"], "nm", args.port)
         for index in (1, 2):
@@ -88,6 +96,8 @@ def main():
     except KeyboardInterrupt:
         print("\nStopping Docs++.")
     finally:
+        for number in STOP_SIGNALS:
+            signal.signal(number, signal.SIG_IGN)  # Finish stopping the servers first.
         for process in reversed(processes):
             if process.poll() is None:
                 process.terminate()
