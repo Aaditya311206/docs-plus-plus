@@ -96,29 +96,40 @@ static void returned_server(const char *id) {
         }
 }
 
-static Msg route_copy(const Meta *file, const char *user, const char *operation) {
-    char *rev = format("%llu", (unsigned long long)file->revision);
-    Msg reply =
-        failure(E_OFFLINE, "Primary is unavailable and no current replica can serve this read");
+/* The replication worker may drop records while mu is released for an RPC, so
+ * collect every current replica first. */
+static Msg route_copy(const char *name, uint64_t revision, const char *user,
+                      const char *operation) {
+    Msg found = {0};
     for (CopyRecord *c = copies; c; c = c->next) {
         Server *ss = map_get(&servers, c->destination);
-        if (c->deleted || !alive(ss) || c->revision != file->revision ||
-            strcmp(c->name, file->name))
+        if (c->deleted || !alive(ss) || c->revision != revision || strcmp(c->name, name))
             continue;
-        Msg q = message(8, "CONTROL", secret, "REP_PREPARE", c->key, file->name, rev, user,
-                        operation),
+        msg_add(&found, c->key);
+        msg_add(&found, ss->host);
+        msg_add(&found, ss->control);
+        msg_add(&found, ss->client);
+    }
+    pthread_mutex_unlock(&mu);
+    char *rev = format("%llu", (unsigned long long)revision);
+    Msg reply =
+        failure(E_OFFLINE, "Primary is unavailable and no current replica can serve this read");
+    int routed = 0;
+    for (size_t i = 0; i < found.n && !routed; i += 4) {
+        char **copy = found.v + i;
+        Msg q = message(8, "CONTROL", secret, "REP_PREPARE", copy[0], name, rev, user, operation),
             r = {0};
-        if (rpc(ss->host, ss->control, &q, &r) && is_ok(&r) && r.n == 2) {
+        routed = rpc(copy[1], copy[2], &q, &r) && is_ok(&r) && r.n == 2;
+        if (routed) {
             msg_free(&reply);
-            reply = message(4, "ROUTE", ss->host, ss->client, r.v[1]);
-            msg_free(&q);
-            msg_free(&r);
-            break;
+            reply = message(4, "ROUTE", copy[1], copy[3], r.v[1]);
         }
         msg_free(&q);
         msg_free(&r);
     }
     free(rev);
+    msg_free(&found);
+    pthread_mutex_lock(&mu);
     return reply;
 }
 

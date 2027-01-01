@@ -37,6 +37,17 @@ static int file_has_permit(const char *name) {
     return 0;
 }
 
+/* A deleted file has nothing left to protect, and a saved permit without its
+ * file would be refused at startup. */
+static void forget_permits(const char *name) {
+    for (size_t b = 0; b < permits.capacity; ++b)
+        for (Entry *e = permits.bucket[b], *next; e; e = next) {
+            next = e->next;
+            if (!strcmp(((CommitPermit *)e->value)->name, name))
+                free_permit(map_remove(&permits, e->key));
+        }
+}
+
 static void permits_save(Msg *m) {
     for (size_t b = 0; b < permits.capacity; ++b)
         for (Entry *e = permits.bucket[b]; e; e = e->next) {
@@ -120,6 +131,7 @@ static Msg authorize_primary(Server *server, const Msg *q, int commit) {
     if (q->n != 8 || !valid_user(q->v[4]) ||
         (commit ? !permit_id(q->v[5]) : (strcmp(q->v[5], "R") && strcmp(q->v[5], "W"))))
         return failure(E_PROTOCOL, "Invalid storage authorization request");
+    wait_for_inventory(server);
     Meta *file = map_get(&files, q->v[3]);
     if (!file || strcmp(file->server, q->v[2]))
         return failure(E_ACCESS, "File is no longer assigned to this storage server");
