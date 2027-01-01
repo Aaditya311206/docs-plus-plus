@@ -137,6 +137,8 @@ def run():
             wait_for(lambda:requests(nodes[1])>prior)
         text=f'b{i} '+text
         expected.append(f'{22+i} {text}')
+        # Writes can outrun copying. Keep the responsive replica inside the window.
+        wait_for(lambda:len(history(nodes[0]))>len(expected)-16,30)
     # A full window releases the blocked replica instead of refusing the write.
     ok(a.write(name,0,(0,'overflow')))
     text='overflow '+text
